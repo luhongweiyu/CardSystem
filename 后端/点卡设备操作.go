@@ -56,7 +56,7 @@ func 尝试复用点卡授权(tx *gorm.DB, 参数 点卡扣费参数, 当前会�
 		心跳键 := 生成点卡心跳缓存键(待复用会话.Admin, 待复用会话.Card, 待复用会话.DeviceID)
 		心跳缓存 := 锁定点卡心跳缓存(心跳键)
 		凭证已变化 := false
-		if !心跳缓存.已失效 && 心跳缓存.会话.ID != 0 {
+		if 心跳缓存.可合并心跳() && 心跳缓存.会话.ID != 0 {
 			凭证已变化 = 心跳缓存.会话.ID != 待复用会话.ID || 心跳缓存.会话.Needle != 待复用会话.Needle
 			if !凭证已变化 {
 				if 心跳缓存.会话.LastHeartbeatAt.After(待复用会话.LastHeartbeatAt) {
@@ -70,8 +70,7 @@ func 尝试复用点卡授权(tx *gorm.DB, 参数 点卡扣费参数, 当前会�
 		当前时间 := time.Now()
 		if 凭证已变化 || !待复用会话.AuthorizedUntil.After(当前时间) || 点卡设备在线(待复用会话, 自动离线分钟, 当前时间) {
 			候选缓存.剔除首个候选()
-			心跳缓存.Unlock()
-			清除点卡心跳缓存占位(心跳键, 心跳缓存)
+			解锁并清除点卡心跳缓存占位(心跳键, 心跳缓存)
 			continue // 只取下一个内存候选；耗尽也不提前查库。
 		}
 		完成缓存变更 := func(已提交 bool) {
@@ -104,8 +103,7 @@ func 尝试复用点卡授权(tx *gorm.DB, 参数 点卡扣费参数, 当前会�
 		if 更新结果.RowsAffected != 1 {
 			// 尚未修改任何会话，直接释放本候选的心跳锁并继续；不补查、不重试它。
 			候选缓存.剔除首个候选()
-			心跳缓存.Unlock()
-			清除点卡心跳缓存占位(心跳键, 心跳缓存)
+			解锁并清除点卡心跳缓存占位(心跳键, 心跳缓存)
 			由事务结束解锁 = false
 			continue
 		}
@@ -164,7 +162,7 @@ func 下线点卡设备(admin string, agentID int, card string, deviceID string)
 		entry := 锁定点卡心跳缓存(key)
 		finish = func(committed bool) { 结束点卡心跳缓存变更(key, entry, committed) }
 		updates := map[string]interface{}{"forced_offline": true, "needle": GetRandomString(32, "a")}
-		if !entry.已失效 && entry.会话.ID == session.ID && entry.会话.Needle == session.Needle {
+		if entry.可合并心跳() && entry.会话.ID == session.ID && entry.会话.Needle == session.Needle {
 			// 只向前同步真实心跳，与下线状态原子提交，不伪造离线时间。
 			updates["last_heartbeat_at"] = gorm.Expr("GREATEST(last_heartbeat_at, ?)", entry.会话.LastHeartbeatAt)
 		}

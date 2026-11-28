@@ -551,6 +551,8 @@ func 退出点卡设备会话(admin string, card string, deviceID string, needle
 	if err := 同步并删除点卡心跳缓存(admin, card, normalizedDeviceID, normalizedNeedle); err != nil {
 		return err
 	}
+	var 已退出会话 点卡设备会话
+	var 退出前缓存 *点卡心跳缓存条目
 	err = db.Transaction(func(tx *gorm.DB) error {
 		// 和登录、复用、下线保持“卡密 -> 会话”的顺序，防止候选读取后
 		// 被退出请求删掉；卡密已删除时仍允许幂等清理残留会话。
@@ -573,17 +575,15 @@ func 退出点卡设备会话(admin string, card string, deviceID string, needle
 		if result.Error != nil || result.RowsAffected != 1 {
 			return fmt.Errorf("退出设备会话失败")
 		}
+		已退出会话 = session
+		// 会话行仍锁定，此刻只记下可能装有旧会话的条目，提交后才锁缓存。
+		退出前缓存 = 查找点卡心跳缓存(生成点卡心跳缓存键(session.Admin, session.Card, session.DeviceID))
 		return nil
 	})
-	if err != nil {
-		return err
+	if err == nil && 退出前缓存 != nil {
+		清除已退出点卡会话缓存(退出前缓存, 已退出会话)
 	}
-	// 防止同步与删除事务之间的并发心跳重新建立缓存。数据库会话已经删除，
-	// 因此这里只需确保残留快照失效，更新零行也视为正常。
-	if cacheErr := 同步并删除点卡心跳缓存(admin, card, normalizedDeviceID, normalizedNeedle); cacheErr != nil {
-		日志("log/启动记录.txt", "退出后同步心跳缓存失败:"+cacheErr.Error())
-	}
-	return nil
+	return err
 }
 
 // 清理点卡设备会话由后台每分钟调用。只有仍可能在线的过期会话才自动

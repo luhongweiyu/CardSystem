@@ -34,6 +34,11 @@ type 点卡心跳缓存条目 struct {
 	已失效    bool
 }
 
+// 同步失败的条目已停止授权，但其中的待写时间仍应参与同一会话的在线判断。
+func (entry *点卡心跳缓存条目) 可合并心跳() bool {
+	return !entry.已失效 || entry.脏
+}
+
 var 全局点卡心跳缓存 = struct {
 	sync.RWMutex
 	数据 map[点卡心跳缓存键]*点卡心跳缓存条目
@@ -73,6 +78,11 @@ func 预留点卡心跳缓存(key 点卡心跳缓存键) *点卡心跳缓存条�
 
 func 清除点卡心跳缓存占位(key 点卡心跳缓存键, entry *点卡心跳缓存条目) {
 	entry.Lock()
+	解锁并清除点卡心跳缓存占位(key, entry)
+}
+
+// 候选已持有设备锁，检查和清理占位后一次解锁，避免持会话行锁重新等待设备锁。
+func 解锁并清除点卡心跳缓存占位(key 点卡心跳缓存键, entry *点卡心跳缓存条目) {
 	defer entry.Unlock()
 	if entry.会话.ID == 0 {
 		entry.已失效 = true
@@ -114,18 +124,17 @@ func 锁定点卡心跳缓存(key 点卡心跳缓存键) *点卡心跳缓存条�
 	}
 }
 
-// 在转移/下线事务结束后调用，阻止等待中的旧心跳继续使用该快照。
+// 设备会话变更事务结束后，按提交结果处理旧快照并释放设备锁。
 func 结束点卡心跳缓存变更(key 点卡心跳缓存键, entry *点卡心跳缓存条目, committed bool) {
-	// 成功时最新心跳已随状态更新一起提交。失败时在事务释放连接后同步，
-	// 避免丢失已有心跳，也避免事务内申请第二条连接造成连接池互相等待。
-	if !committed {
-		if err := 同步点卡心跳缓存条目(entry); err != nil {
-			日志("log/启动记录.txt", "设备操作回滚后同步心跳失败:"+err.Error())
-		}
+	defer entry.Unlock()
+	if !committed && entry.脏 {
+		// 保留最后的真实心跳。下次心跳立即按原 needle 同步，也能复核提交结果不明的会话。
+		entry.上次同步时间 = time.Time{}
+		return
 	}
+	entry.脏 = false
 	entry.已失效 = true
 	从点卡心跳缓存删除(key, entry)
-	entry.Unlock()
 }
 
 // 尝试记录点卡缓存心跳只处理仍在授权期内的普通心跳。授权已经到期时不能先把
@@ -163,7 +172,7 @@ func 尝试记录点卡缓存心跳(admin string, card string, deviceID string, 
 	// 普通心跳不再由后台任务扫描。达到同步间隔时，由当前这次心跳
 	// 负责把最新时间写入数据库；条目锁保证同一设备不会并发重复写入。
 	if entry.脏 && now.Sub(entry.上次同步时间) >= 心跳缓存同步间隔值 {
-		if err := 同步点卡心跳缓存条目(entry); err != nil {
+		if err := 同步点卡心跳缓存条目(key, entry, now.Add(-心跳缓存同步间隔值)); err != nil {
 			return 点卡心跳结果{}, true, err
 		}
 		if entry.已失效 {
@@ -178,24 +187,41 @@ func 尝试记录点卡缓存心跳(admin string, card string, deviceID string, 
 	}, true, nil
 }
 
-// 同步缓存条目要求调用方已经持有条目锁。更新条件包含完整会话身份并且只允许
-// 时间向前推进，防止并发数据库事务完成后被较旧的缓存时间倒写。
-func 同步点卡心跳缓存条目(entry *点卡心跳缓存条目) error {
-	if entry == nil || entry.已失效 || !entry.脏 {
+// 调用和返回时均持有设备锁；只在申请连接期间放锁。截止时间为零表示操作前强制同步。
+func 同步点卡心跳缓存条目(key 点卡心跳缓存键, entry *点卡心跳缓存条目, 同步截止 time.Time) error {
+	if !entry.脏 {
 		return nil
 	}
 	if db_point_device_session == nil {
 		return fmt.Errorf("数据库尚未初始化")
 	}
+	pool, err := db_point_device_session.DB()
+	if err != nil {
+		return err
+	}
+	ctx := db_point_device_session.Statement.Context
+	entry.Unlock()
+	conn, err := pool.Conn(ctx)
+	entry.Lock()
+	if err != nil {
+		return fmt.Errorf("获取心跳同步连接失败: %w", err)
+	}
+	defer conn.Close()
+
+	// 一个条目只装载一次会话。等待期间条目可能已被替换，或另一心跳已经完成本轮同步。
+	if 查找点卡心跳缓存(key) != entry || !entry.脏 || (!同步截止.IsZero() && entry.上次同步时间.After(同步截止)) {
+		return nil
+	}
 	session := entry.会话
-	result := db_point_device_session.
-		Where("id = ? AND admin = ? AND card = ? AND device_id = ? AND needle = ? AND last_heartbeat_at < ?", session.ID, session.Admin, session.Card, session.DeviceID, session.Needle, session.LastHeartbeatAt).
+	// 独立的 GORM 会话绑定已取得的连接，保留原有更新条件和 SQL 日志。
+	writer := db_point_device_session.WithContext(ctx)
+	writer.Statement.ConnPool = conn
+	result := writer.Where("id = ? AND admin = ? AND card = ? AND device_id = ? AND needle = ? AND last_heartbeat_at < ?", session.ID, session.Admin, session.Card, session.DeviceID, session.Needle, session.LastHeartbeatAt).
 		Update("last_heartbeat_at", session.LastHeartbeatAt)
 	if result.Error != nil {
 		return fmt.Errorf("同步设备心跳失败: %w", result.Error)
 	}
-	// RowsAffected=0 可能是数据库已有相同或更新的时间，也可能是会话已删除。
-	// 两种情况都让缓存失效，下一次心跳重新读取数据库最安全。
+	// 会话已变更或数据库时间已追平，下次从数据库重新读取。
 	if result.RowsAffected == 0 {
 		entry.已失效 = true
 	}
@@ -212,9 +238,18 @@ func 从点卡心跳缓存删除(key 点卡心跳缓存键, expected *点卡心�
 	全局点卡心跳缓存.Unlock()
 }
 
-// 同步并删除点卡心跳缓存供登录、续费、退出及后台清理统一调用。数据库同步
-// 期间只持有当前设备的条目锁；随后无论同步成功与否都让快照失效，避免状态操作
-// 失败后旧缓存继续对外授权。同步错误仍向调用方返回，由原业务决定是否继续事务。
+// 退出已提交。撤掉空占位以阻止迟到的旧心跳回填；已载入的快照只清理本次删除的会话。
+func 清除已退出点卡会话缓存(entry *点卡心跳缓存条目, session 点卡设备会话) {
+	entry.Lock()
+	if entry.会话.ID != 0 && (entry.会话.ID != session.ID || entry.会话.Needle != session.Needle) {
+		entry.Unlock()
+		return
+	}
+	key := 生成点卡心跳缓存键(session.Admin, session.Card, session.DeviceID)
+	结束点卡心跳缓存变更(key, entry, true)
+}
+
+// 操作前后使快照失效。同步失败时禁止缓存授权，保留待写时间供后续请求重试。
 func 同步并删除点卡心跳缓存(admin string, card string, deviceID string, expectedNeedle string) error {
 	key := 生成点卡心跳缓存键(admin, card, deviceID)
 	entry := 查找点卡心跳缓存(key)
@@ -223,18 +258,15 @@ func 同步并删除点卡心跳缓存(admin string, card string, deviceID strin
 	}
 
 	entry.Lock()
-	if entry.已失效 {
-		从点卡心跳缓存删除(key, entry)
-		entry.Unlock()
-		return nil
-	}
-	if entry.会话.ID != 0 && expectedNeedle != "" && entry.会话.Needle != expectedNeedle {
+	if !entry.已失效 && entry.会话.ID != 0 && expectedNeedle != "" && entry.会话.Needle != expectedNeedle {
 		entry.Unlock()
 		return fmt.Errorf("卡密可能在别处登录!")
 	}
-	syncErr := 同步点卡心跳缓存条目(entry)
+	syncErr := 同步点卡心跳缓存条目(key, entry, time.Time{})
 	entry.已失效 = true
-	从点卡心跳缓存删除(key, entry)
+	if syncErr == nil {
+		从点卡心跳缓存删除(key, entry)
+	}
 	entry.Unlock()
 	return syncErr
 }
@@ -299,7 +331,7 @@ func 同步并删除软件点卡心跳缓存(admin string, softwareID int) error
 			continue
 		}
 		entry.Lock()
-		matches := !entry.已失效 && entry.会话.Software == softwareID
+		matches := entry.可合并心跳() && entry.会话.Software == softwareID
 		entry.Unlock()
 		if !matches {
 			continue
@@ -324,7 +356,7 @@ func 合并点卡心跳缓存(session *点卡设备会话) {
 	}
 	entry.Lock()
 	defer entry.Unlock()
-	if entry.已失效 || entry.会话.ID != session.ID || entry.会话.Needle != session.Needle {
+	if !entry.可合并心跳() || entry.会话.ID != session.ID || entry.会话.Needle != session.Needle {
 		return
 	}
 	if entry.会话.LastHeartbeatAt.After(session.LastHeartbeatAt) {
